@@ -1,125 +1,198 @@
 """
-Step 1 — Data setup for Camelyon17-WILDS
-Project: SSL pretraining for cross-hospital generalization
+Shared data module for Camelyon17-WILDS (used by ALL setups a-d).
 
-What this script does (run the parts one at a time the first time):
-  1. Downloads Camelyon17-WILDS (labeled version, ~10 GB)
-  2. Prints how many images each split / hospital / label has
-  3. Builds a fixed ~100k training subset, balanced across hospitals and labels
-  4. Saves the subset indices so your partner uses the EXACT same data
-  5. Saves a picture grid of patches from each hospital (shows the stain shift)
-  6. Checks that the dataloaders work and gives the normalization stats
+Run once as a script to create the shared splits:
+    python src/data.py --root /content/data
 
-Install first:
-    pip install wilds torch torchvision matplotlib pandas
+This will:
+  1. Download Camelyon17-WILDS (labeled, ~10 GB) if needed
+  2. Print image counts per split / hospital / label
+  3. Build a fixed ~100k training subset, stratified by hospital AND label
+  4. Build the 10% label subset (stratified, taken from the 100k subset)
+  5. Save both index files + normalization stats into data/splits/
+  6. Print an MD5 fingerprint of each index file so teammates can check
+     they have the exact same images
+  7. Save a grid of patches per hospital (shows the staining shift)
+
+Splits (official WILDS):
+  train  : hospitals 0, 3, 4  -> training (we use the 100k subset)
+  id_val : hospitals 0, 3, 4  -> in-distribution TEST. Never use for tuning.
+  val    : hospital 1         -> tuning / model selection
+  test   : hospital 2         -> unseen-hospital TEST
 """
 
 import os
+import json
+import hashlib
+import argparse
+
 import numpy as np
 import pandas as pd
 import torch
 import torchvision.transforms as T
-import matplotlib.pyplot as plt
-from wilds import get_dataset
-from wilds.common.data_loaders import get_train_loader, get_eval_loader
 
-ROOT = "data"                 # where the dataset will be stored
-OUT = "step1_outputs"         # where results of this step go
-SUBSET_SIZE = 100_000
-SEED = 0
-os.makedirs(OUT, exist_ok=True)
+SPLITS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "splits")
+
 
 # ---------------------------------------------------------------------------
-# 1. Download
+# Loading
 # ---------------------------------------------------------------------------
-dataset = get_dataset(dataset="camelyon17", root_dir=ROOT, download=True)
+def load_dataset(root):
+    from wilds import get_dataset
+    return get_dataset(dataset="camelyon17", root_dir=root, download=True)
 
-# metadata_array columns are ['hospital', 'slide', 'y']
-meta = dataset.metadata_array.numpy()
-df = pd.DataFrame({
-    "idx": np.arange(len(dataset)),
-    "hospital": meta[:, 0],
-    "slide": meta[:, 1],
-    "y": dataset.y_array.numpy(),
-    "split": dataset.split_array,
-})
-inv_split = {v: k for k, v in dataset.split_dict.items()}
-df["split"] = df["split"].map(inv_split)
 
-# ---------------------------------------------------------------------------
-# 2. Explore: counts per split x hospital x label
-# ---------------------------------------------------------------------------
-table = df.groupby(["split", "hospital", "y"]).size().unstack("y", fill_value=0)
-table.columns = ["normal (0)", "tumor (1)"]
-print("\nImages per split / hospital / label:\n", table)
-table.to_csv(f"{OUT}/split_counts.csv")
+def metadata_frame(dataset):
+    """One row per image: global index, hospital, slide, label, split name."""
+    meta = dataset.metadata_array.numpy()
+    inv_split = {v: k for k, v in dataset.split_dict.items()}
+    return pd.DataFrame({
+        "idx": np.arange(len(dataset)),
+        "hospital": meta[:, 0],
+        "slide": meta[:, 1],
+        "y": dataset.y_array.numpy(),
+        "split": pd.Series(np.asarray(dataset.split_array)).map(inv_split).values,
+    })
 
-# ---------------------------------------------------------------------------
-# 3. Fixed training subset (~100k), stratified by hospital AND label
-#    Only the TRAIN split is reduced. Evaluation splits stay complete.
-# ---------------------------------------------------------------------------
-rng = np.random.default_rng(SEED)
-train_df = df[df.split == "train"]
-groups = train_df.groupby(["hospital", "y"])
-per_group = SUBSET_SIZE // groups.ngroups
-chosen = []
-for _, g in groups:
-    n = min(per_group, len(g))
-    chosen.append(rng.choice(g.idx.values, size=n, replace=False))
-train_idx = np.sort(np.concatenate(chosen))
-np.save(f"{OUT}/train_subset_idx_seed{SEED}.npy", train_idx)
-print(f"\nTraining subset: {len(train_idx)} images")
-print(df.loc[train_idx].groupby(["hospital", "y"]).size().unstack())
+
+def indices_md5(idx):
+    return hashlib.md5(np.asarray(idx, dtype=np.int64).tobytes()).hexdigest()
+
 
 # ---------------------------------------------------------------------------
-# 4. Picture grid: 8 patches from each hospital
+# Subsets
 # ---------------------------------------------------------------------------
-fig, axes = plt.subplots(5, 8, figsize=(12, 8))
-for h in range(5):
-    idxs = rng.choice(df[df.hospital == h].idx.values, 8, replace=False)
-    for j, i in enumerate(idxs):
-        x, y, _ = dataset[i]
-        axes[h, j].imshow(x)
-        axes[h, j].axis("off")
-        axes[h, j].set_title(f"H{h} y={int(y)}", fontsize=7)
-plt.tight_layout()
-plt.savefig(f"{OUT}/patches_by_hospital.png", dpi=120)
-print(f"\nSaved {OUT}/patches_by_hospital.png")
+def stratified_sample(df, n_total, rng):
+    """Take ~n_total rows, the same number from each (hospital, label) group."""
+    groups = df.groupby(["hospital", "y"])
+    per_group = n_total // groups.ngroups
+    chosen = []
+    for _, g in groups:
+        k = min(per_group, len(g))
+        chosen.append(rng.choice(g.idx.values, size=k, replace=False))
+    return np.sort(np.concatenate(chosen))
+
+
+def compute_norm_stats(dataset, idx, n=5000, seed=0):
+    rng = np.random.default_rng(seed)
+    sample = rng.choice(idx, size=min(n, len(idx)), replace=False)
+    to_tensor = T.ToTensor()
+    pix = torch.stack([to_tensor(dataset[int(i)][0]) for i in sample])
+    return pix.mean(dim=(0, 2, 3)).tolist(), pix.std(dim=(0, 2, 3)).tolist()
+
+
+def make_splits(dataset, size=100_000, low_frac=0.10, seed=0, out_dir=SPLITS_DIR):
+    os.makedirs(out_dir, exist_ok=True)
+    df = metadata_frame(dataset)
+    rng = np.random.default_rng(seed)
+
+    train_df = df[df.split == "train"]
+    full_idx = stratified_sample(train_df, size, rng)
+    low_idx = stratified_sample(df.loc[full_idx], int(len(full_idx) * low_frac), rng)
+
+    np.save(os.path.join(out_dir, f"train_subset_100pct_seed{seed}.npy"), full_idx)
+    np.save(os.path.join(out_dir, f"train_subset_10pct_seed{seed}.npy"), low_idx)
+
+    mean, std = compute_norm_stats(dataset, full_idx, seed=seed)
+    info = {
+        "seed": seed,
+        "n_100pct": int(len(full_idx)), "md5_100pct": indices_md5(full_idx),
+        "n_10pct": int(len(low_idx)), "md5_10pct": indices_md5(low_idx),
+        "mean": mean, "std": std,
+    }
+    with open(os.path.join(out_dir, "splits_info.json"), "w") as f:
+        json.dump(info, f, indent=2)
+    return df, full_idx, low_idx, info
+
 
 # ---------------------------------------------------------------------------
-# 5. Normalization stats (mean/std per channel) from the training subset
+# Loaders (imported by the training scripts)
 # ---------------------------------------------------------------------------
-to_tensor = T.ToTensor()
-sample = rng.choice(train_idx, 5000, replace=False)
-pix = torch.stack([to_tensor(dataset[i][0]) for i in sample])  # (N,3,96,96)
-mean = pix.mean(dim=(0, 2, 3)).tolist()
-std = pix.std(dim=(0, 2, 3)).tolist()
-print(f"\nTrain mean: {mean}\nTrain std:  {std}")
-np.save(f"{OUT}/norm_stats.npy", np.array([mean, std]))
+def get_transforms(mean, std):
+    # Tissue has no "up" direction, so flips are safe augmentations.
+    train_tf = T.Compose([
+        T.RandomHorizontalFlip(), T.RandomVerticalFlip(),
+        T.ToTensor(), T.Normalize(mean, std),
+    ])
+    eval_tf = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
+    return train_tf, eval_tf
+
+
+def build_loaders(dataset, label_frac=1.0, batch_size=128, num_workers=2,
+                  splits_dir=SPLITS_DIR, split_seed=0, eval_limit=None):
+    """Returns dict of DataLoaders: train, val (hospital 1), id (id_val), ood (test)."""
+    from wilds.datasets.wilds_dataset import WILDSSubset
+
+    tag = "100pct" if label_frac >= 1.0 else "10pct"
+    train_idx = np.load(os.path.join(splits_dir, f"train_subset_{tag}_seed{split_seed}.npy"))
+    with open(os.path.join(splits_dir, "splits_info.json")) as f:
+        info = json.load(f)
+    train_tf, eval_tf = get_transforms(info["mean"], info["std"])
+
+    def eval_subset(split):
+        sub = dataset.get_subset(split, transform=eval_tf)
+        if eval_limit:  # only for quick smoke tests
+            rng = np.random.default_rng(0)
+            keep = rng.choice(sub.indices, size=min(eval_limit, len(sub.indices)), replace=False)
+            sub = WILDSSubset(dataset, np.sort(keep), eval_tf)
+        return sub
+
+    sets = {
+        "train": WILDSSubset(dataset, train_idx, train_tf),
+        "val": eval_subset("val"),
+        "id": eval_subset("id_val"),
+        "ood": eval_subset("test"),
+    }
+    loaders = {}
+    for name, ds in sets.items():
+        is_train = name == "train"
+        loaders[name] = torch.utils.data.DataLoader(
+            ds, batch_size=batch_size if is_train else batch_size * 2,
+            shuffle=is_train, drop_last=is_train, num_workers=num_workers,
+            pin_memory=True, persistent_workers=num_workers > 0,
+        )
+    return loaders
+
 
 # ---------------------------------------------------------------------------
-# 6. Dataloaders — the ones setups (a)-(d) will reuse
+# Script entry point
 # ---------------------------------------------------------------------------
-train_tf = T.Compose([
-    T.RandomHorizontalFlip(), T.RandomVerticalFlip(),
-    T.ToTensor(), T.Normalize(mean, std),
-])
-eval_tf = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
+def save_grid(dataset, df, path, seed=0):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    rng = np.random.default_rng(seed)
+    fig, axes = plt.subplots(5, 8, figsize=(12, 8))
+    for h in range(5):
+        idxs = rng.choice(df[df.hospital == h].idx.values, 8, replace=False)
+        for j, i in enumerate(idxs):
+            x, y, _ = dataset[int(i)]
+            axes[h, j].imshow(x)
+            axes[h, j].axis("off")
+            axes[h, j].set_title(f"H{h} y={int(y)}", fontsize=7)
+    plt.tight_layout()
+    plt.savefig(path, dpi=120)
 
-train_full = dataset.get_subset("train", transform=train_tf)
-# keep only our 100k subset (train_full.indices are global indices)
-pos = np.where(np.isin(train_full.indices, train_idx))[0]
-train_set = torch.utils.data.Subset(train_full, pos)
 
-id_set = dataset.get_subset("id_val", transform=eval_tf)   # training hospitals
-val_set = dataset.get_subset("val", transform=eval_tf)     # hospital 1 (tuning)
-test_set = dataset.get_subset("test", transform=eval_tf)   # hospital 2 (unseen)
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default="data")
+    ap.add_argument("--size", type=int, default=100_000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--figures", default="figures")
+    args = ap.parse_args()
 
-train_loader = torch.utils.data.DataLoader(train_set, batch_size=128, shuffle=True, num_workers=4)
-test_loader = get_eval_loader("standard", test_set, batch_size=256, num_workers=4)
+    dataset = load_dataset(args.root)
+    df, full_idx, low_idx, info = make_splits(dataset, size=args.size, seed=args.seed)
 
-x, y, m = next(iter(train_loader))
-print(f"\nBatch check: x {tuple(x.shape)}, y {tuple(y.shape)}, metadata {tuple(m.shape)}")
-print("Sizes -> train:", len(train_set), "| id_val:", len(id_set),
-      "| val:", len(val_set), "| test:", len(test_set))
-print("\nStep 1 done.")
+    table = df.groupby(["split", "hospital", "y"]).size().unstack("y", fill_value=0)
+    table.columns = ["normal (0)", "tumor (1)"]
+    print("\nImages per split / hospital / label:\n", table)
+    print("\n100% subset per (hospital, label):\n",
+          df.loc[full_idx].groupby(["hospital", "y"]).size().unstack())
+    print("\nSplit info:", json.dumps(info, indent=2))
+
+    os.makedirs(args.figures, exist_ok=True)
+    save_grid(dataset, df, os.path.join(args.figures, "patches_by_hospital.png"), args.seed)
+    print(f"\nSaved {args.figures}/patches_by_hospital.png")
+    print("Data setup done.")
