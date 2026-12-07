@@ -41,3 +41,19 @@ Then copy `step1_outputs/train_subset_idx_seed0.npy` into `data/splits/` and com
 - Dataset, checkpoints and logs are NOT committed (see .gitignore).
 - Work on your own branch (`setup-a`, `ssl`), merge to `main` once it runs.
 - Shared files (`data.py`, `models.py`, `evaluate.py`) change only after both agree.
+## Data splits created (Colab, seed 0)
+Run `python src/data.py --root <data dir>` - it regenerates the same files. Check your fingerprints match:
+
+| File | Images | MD5 of indices |
+|---|---|---|
+| train_subset_100pct_seed0.npy | 99,996 (16,666 per hospital x label) | `d87c778faade297a26820a2ee35362e8` |
+| train_subset_10pct_seed0.npy | 9,996 | `ca3d5e03f2060934bb20c5aa495dd291` |
+
+Normalization (from the 100% subset): mean `[0.7403, 0.5899, 0.7146]`, std `[0.1807, 0.2159, 0.1722]`
+
+## Setup (a) run settings
+ResNet-50 from scratch, SGD (momentum 0.9, Nesterov), lr 0.01 one-cycle, weight decay 1e-4, batch 128, flips only, AMP.
+- 100% labels: 10 epochs (~7,800 steps)
+- 10% labels: 30 epochs (~2,300 steps) - more epochs so the small set still gets enough updates
+- Best epoch chosen by AUROC on `val` (hospital 1); then tested once on `id_val` and `test` (hospital 2)
+- Seeds 0, 1, 2. Results: `results/results.csv`
