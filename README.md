@@ -8,8 +8,8 @@ Team: Shams Hussein Jawad Nasrullah, Mohamed Ayham Jelassi
 | Setup | Description | Owner |
 |---|---|---|
 | (a) | Supervised training from scratch | Shams |
-| (b) | SSL pretraining (SimCLR / MoCo v2) + fine-tuning | Mohamed |
-| (c) | (b) + unlabeled images from the unseen hospital | Mohamed |
+| (b) | SSL pretraining (SimCLR / MoCo v2) + fine-tuning | Ayham |
+| (c) | (b) + unlabeled images from the unseen hospital | Ayham |
 | (d) | ImageNet-pretrained reference | TBD |
 
 ## Data splits (Camelyon17-WILDS official)
