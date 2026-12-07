@@ -23,7 +23,7 @@ Team: Shams Hussein Jawad Nasrullah, Mohamed Ayham Jelassi
 ## Repo layout
 ```
 configs/        one config per run (setup, label %, seed, lr, epochs)
-data/splits/    shared subset indices (train_subset_idx_seed0.npy) - commit these
+data/splits/    subset indices + splits_info.json (made by src/data.py)
 src/data.py     shared: download, subset, transforms, loaders
 src/models.py   shared: ResNet-50 builder
 src/evaluate.py shared: AUROC, accuracy, ECE, performance drop
@@ -33,9 +33,9 @@ results/        one CSV row per run
 ## Getting started
 ```bash
 pip install -r requirements.txt
-python src/data.py   # downloads ~10 GB, creates the subset + stats
+python src/data.py --root <data dir>   # downloads ~10 GB, writes data/splits/ (indices, stats, fingerprints)
+python src/train_supervised.py --root <data dir> --label_frac 1.0 --seed 0
 ```
-Then copy `step1_outputs/train_subset_idx_seed0.npy` into `data/splits/` and commit it.
 
 ## Rules
 - Dataset, checkpoints and logs are NOT committed (see .gitignore).
