@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# --- project ---
+data/*
+!data/splits/
+step1_outputs/
+*.pt
+*.pth
+*.ckpt
+runs/
+wandb/
+logs/
